@@ -3,10 +3,18 @@ description: Validates the given file matches the Keep a Changelog spec and repo
 
 # Define your inputs here.
 inputs:
-  changelog:
-    description: Path to the changelog file
-    required: true
-    default: CHANGELOG.md
+  changelog_files:
+    description: The changelog file(s) to check
+    required: false
+    default: "**/CHANGELOG.md"
+  validate_contents:
+    description: TODO
+    required: false
+    default: "true"
+  validate_unreleased:
+    description: TODO
+    required: false
+    default: "true"
 
 runs:
   using: docker
