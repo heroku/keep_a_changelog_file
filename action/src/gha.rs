@@ -1,253 +1,182 @@
-use crate::ActionError;
-use std::collections::HashMap;
+//! Helpers for reading inputs and issuing workflow commands from a GitHub Action.
+//!
+//! See <https://docs.github.com/en/actions/reference/workflow-commands-for-github-actions>.
+
 use std::fmt::{Display, Formatter};
-use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[bon::builder]
-pub(crate) fn get_input(
-    #[builder(start_fn)] //
-    name: &str,
-    #[builder(default = false)] //
-    required: bool,
-    #[builder(default = false)] trim_whitespace: bool,
-) -> Result<String, InputError> {
-    let name = format!("INPUT_{}", name.replace(" ", "_").to_ascii_uppercase());
-    match std::env::var(&name) {
-        Ok(val) => {
-            if trim_whitespace {
-                Ok(val.trim().to_string())
-            } else {
-                Ok(val)
-            }
-        }
-        Err(_) => {
-            if required {
-                Err(InputError::MissingRequiredValue(name.to_string()))
-            } else {
-                Ok(String::default())
-            }
-        }
-    }
+/// Reads the value of an input. GitHub provides inputs (including defaults) to Docker actions as
+/// `INPUT_<NAME>` environment variables.
+pub(crate) fn get_input(name: &str) -> Option<String> {
+    std::env::var(format!(
+        "INPUT_{}",
+        name.replace(' ', "_").to_ascii_uppercase()
+    ))
+    .ok()
 }
 
-#[bon::builder]
-pub(crate) fn get_multiline_input(
-    #[builder(start_fn)] //
-    name: &str,
-    #[builder(default = false)] //
-    required: bool,
-    #[builder(default = false)] trim_whitespace: bool,
-) -> Result<Vec<String>, InputError> {
-    let value = get_input(name)
-        .required(required)
-        .trim_whitespace(trim_whitespace)
-        .call()?;
-    Ok(value
+/// Reads an input with one value per line, ignoring blank lines and surrounding whitespace.
+pub(crate) fn get_multiline_input(name: &str) -> Vec<String> {
+    parse_multiline(&get_input(name).unwrap_or_default())
+}
+
+fn parse_multiline(value: &str) -> Vec<String> {
+    value
         .lines()
+        .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(|line| {
-            if trim_whitespace {
-                line.trim().to_string()
-            } else {
-                line.to_string()
-            }
-        })
-        .collect())
+        .map(ToString::to_string)
+        .collect()
 }
 
-const TRUE_VALUES: [&str; 3] = ["true", "True", "TRUE"];
-const FALSE_VALUES: [&str; 3] = ["false", "False", "FALSE"];
+/// Reads a boolean input using the values from the YAML 1.2 "Core Schema".
+pub(crate) fn get_boolean_input(name: &str) -> Result<bool, InputError> {
+    parse_boolean(name, get_input(name).as_deref().map(str::trim))
+}
 
-#[bon::builder]
-pub(crate) fn get_boolean_input(
-    #[builder(start_fn)] //
-    name: &str,
-    #[builder(default = false)] //
-    required: bool,
-    #[builder(default = false)] trim_whitespace: bool,
-) -> Result<bool, InputError> {
-    let value = get_input(name)
-        .required(required)
-        .trim_whitespace(trim_whitespace)
-        .call()?;
-
-    if TRUE_VALUES.contains(&value.as_str()) {
-        return Ok(true);
+fn parse_boolean(name: &str, value: Option<&str>) -> Result<bool, InputError> {
+    match value {
+        Some("true" | "True" | "TRUE") => Ok(true),
+        Some("false" | "False" | "FALSE") => Ok(false),
+        _ => Err(InputError::InvalidBoolean(name.to_string())),
     }
-
-    if FALSE_VALUES.contains(&value.as_str()) {
-        return Ok(false);
-    }
-
-    Err(InputError::InvalidBooleanType(name.to_string()))
 }
 
 #[derive(Debug)]
 pub(crate) enum InputError {
-    MissingRequiredValue(String),
-    InvalidBooleanType(String),
+    InvalidBoolean(String),
 }
 
-pub(crate) fn github_step_summary() -> Result<PathBuf, ActionError> {
-    std::env::var("GITHUB_STEP_SUMMARY")
-        .map(PathBuf::from)
-        .map_err(|_| ActionError::Environment("GITHUB_STEP_SUMMARY".to_string()))
+/// The location in a file that an annotation applies to.
+pub(crate) struct Location<'a> {
+    pub(crate) file: &'a Path,
+    pub(crate) start_line: usize,
+    pub(crate) start_column: usize,
+    pub(crate) end_line: usize,
+    pub(crate) end_column: usize,
 }
 
-pub(crate) fn github_base_ref() -> Result<String, ActionError> {
+pub(crate) fn debug(message: &str) {
+    println!("{}", Command::new("debug", message));
+}
+
+pub(crate) fn notice(message: &str) {
+    println!("{}", Command::new("notice", message));
+}
+
+pub(crate) fn error(message: &str) {
+    println!("{}", Command::new("error", message));
+}
+
+/// Reports an error that is shown as an annotation on the given file location.
+pub(crate) fn file_error(title: &str, message: &str, location: &Location) {
+    println!(
+        "{}",
+        Command::new("error", message)
+            .property("title", title)
+            .property("file", &location.file.to_string_lossy())
+            .property("line", &location.start_line.to_string())
+            .property("col", &location.start_column.to_string())
+            .property("endLine", &location.end_line.to_string())
+            .property("endColumn", &location.end_column.to_string())
+    );
+}
+
+pub(crate) fn step_summary_file() -> Option<PathBuf> {
+    std::env::var("GITHUB_STEP_SUMMARY").ok().map(PathBuf::from)
+}
+
+/// The name of the branch a pull request targets. Only available for pull request events.
+pub(crate) fn base_ref() -> Option<String> {
     std::env::var("GITHUB_BASE_REF")
-        .map(String::from)
-        .map_err(|_| ActionError::Environment("GITHUB_BASE_REF".to_string()))
-}
-
-pub(crate) fn debug(message: impl Into<String>) {
-    issue_command(Command {
-        command: CommandType::Debug,
-        message: message.into(),
-        properties: CommandProperties {
-            inner: HashMap::new(),
-        },
-    })
-}
-
-#[bon::builder]
-pub(crate) fn error(
-    #[builder(start_fn, into)] //
-    message: String,
-    #[builder(into)] //
-    title: Option<String>,
-    file: Option<PathBuf>,
-    start_line: Option<usize>,
-    end_line: Option<usize>,
-    start_column: Option<usize>,
-    end_column: Option<usize>,
-) {
-    issue_command(Command {
-        command: CommandType::Error,
-        properties: AnnotationProperties::builder()
-            .maybe_title(title)
-            .maybe_file(file)
-            .maybe_start_line(start_line)
-            .maybe_end_line(end_line)
-            .maybe_start_column(start_column)
-            .maybe_end_column(end_column)
-            .build()
-            .into(),
-        message,
-    });
-}
-
-fn issue_command(command: Command) {
-    println!("{command}");
+        .ok()
+        .filter(|value| !value.is_empty())
 }
 
 struct Command {
-    command: CommandType,
+    name: &'static str,
     message: String,
-    properties: CommandProperties,
+    properties: Vec<(&'static str, String)>,
 }
 
-const CMD_STRING: &str = "::";
+impl Command {
+    fn new(name: &'static str, message: &str) -> Self {
+        Self {
+            name,
+            message: message.to_string(),
+            properties: vec![],
+        }
+    }
+
+    fn property(mut self, key: &'static str, value: &str) -> Self {
+        self.properties.push((key, value.to_string()));
+        self
+    }
+}
 
 impl Display for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{CMD_STRING}{}", self.command)?;
-        if !self.properties.is_empty() {
-            write!(f, " ")?;
+        write!(f, "::{}", self.name)?;
+        for (index, (key, value)) in self.properties.iter().enumerate() {
+            let separator = if index == 0 { " " } else { "," };
+            write!(f, "{separator}{key}={}", escape_property(value))?;
         }
-        let mut property_strings = vec![];
-        for (key, value) in self.properties.deref() {
-            property_strings.push(format!("{}={}", key, escape_property(value)));
-        }
-        write!(f, "{}", property_strings.join(","))?;
-        write!(f, "{CMD_STRING}{}", escape_data(&self.message))
-    }
-}
-
-enum CommandType {
-    Error,
-    Debug,
-}
-
-impl Display for CommandType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CommandType::Error => write!(f, "error"),
-            CommandType::Debug => write!(f, "debug"),
-        }
-    }
-}
-
-struct CommandProperties {
-    inner: HashMap<String, String>,
-}
-
-impl Deref for CommandProperties {
-    type Target = HashMap<String, String>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-#[derive(bon::Builder)]
-struct AnnotationProperties {
-    title: Option<String>,
-    file: Option<PathBuf>,
-    start_line: Option<usize>,
-    end_line: Option<usize>,
-    start_column: Option<usize>,
-    end_column: Option<usize>,
-}
-
-impl From<AnnotationProperties> for CommandProperties {
-    fn from(props: AnnotationProperties) -> Self {
-        let mut inner = HashMap::new();
-        if let Some(title) = props.title {
-            inner.insert("title".to_string(), escape_property(&title));
-        }
-        if let Some(file) = props.file {
-            inner.insert("file".to_string(), escape_property(&file.to_string_lossy()));
-        }
-        if let Some(start_line) = props.start_line {
-            inner.insert(
-                "startLine".to_string(),
-                escape_property(&start_line.to_string()),
-            );
-        }
-        if let Some(end_line) = props.end_line {
-            inner.insert(
-                "endLine".to_string(),
-                escape_property(&end_line.to_string()),
-            );
-        }
-        if let Some(start_column) = props.start_column {
-            inner.insert(
-                "startColumn".to_string(),
-                escape_property(&start_column.to_string()),
-            );
-        }
-        if let Some(end_column) = props.end_column {
-            inner.insert(
-                "endColumn".to_string(),
-                escape_property(&end_column.to_string()),
-            );
-        }
-        CommandProperties { inner }
+        write!(f, "::{}", escape_data(&self.message))
     }
 }
 
 fn escape_data(data: &str) -> String {
-    data.replace("%", "%25")
-        .replace("\r", "%0D")
-        .replace("\n", "%0A")
+    data.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
 }
 
 fn escape_property(data: &str) -> String {
-    data.replace("%", "%25")
-        .replace("\r", "%0D")
-        .replace("\n", "%0A")
-        .replace(":", "%3A")
-        .replace(",", "%2C")
+    escape_data(data).replace(':', "%3A").replace(',', "%2C")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_without_properties() {
+        assert_eq!(
+            Command::new("error", "50% done\nnext line").to_string(),
+            "::error::50%25 done%0Anext line"
+        );
+    }
+
+    #[test]
+    fn command_with_properties_is_escaped_once() {
+        assert_eq!(
+            Command::new("error", "a: b, c")
+                .property("title", "Invalid: changelog, really")
+                .property("file", "dir/CHANGELOG.md")
+                .property("line", "3")
+                .to_string(),
+            "::error title=Invalid%3A changelog%2C really,file=dir/CHANGELOG.md,line=3::a: b, c"
+        );
+    }
+
+    #[test]
+    fn multiline_values() {
+        assert_eq!(
+            parse_multiline("  CHANGELOG.md\n\n  buildpacks/*/CHANGELOG.md  \n"),
+            vec!["CHANGELOG.md", "buildpacks/*/CHANGELOG.md"]
+        );
+    }
+
+    #[test]
+    fn boolean_values() {
+        for value in ["true", "True", "TRUE"] {
+            assert!(parse_boolean("x", Some(value)).unwrap());
+        }
+        for value in ["false", "False", "FALSE"] {
+            assert!(!parse_boolean("x", Some(value)).unwrap());
+        }
+        for value in [Some("yes"), Some(""), None] {
+            assert!(parse_boolean("x", value).is_err());
+        }
+    }
 }

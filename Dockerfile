@@ -1,13 +1,10 @@
-FROM rust:latest AS builder
-
-# MUSL is needed to produce a static binary
-RUN rustup target add x86_64-unknown-linux-musl
-
+FROM rust:alpine AS builder
 WORKDIR /app
 COPY . .
+RUN cargo install --path action --root /usr/local
 
-RUN cargo install --target x86_64-unknown-linux-musl --path action
-
-FROM scratch
-COPY --from=builder /usr/local/cargo/bin/action /bin/changelog-action
-ENTRYPOINT ["/bin/changelog-action"]
+FROM alpine:3
+# git is used to read the changelogs from the pull request's base branch
+RUN apk add --no-cache git
+COPY --from=builder /usr/local/bin/action /usr/local/bin/changelog-action
+ENTRYPOINT ["/usr/local/bin/changelog-action"]

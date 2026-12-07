@@ -1,22 +1,21 @@
 name: Validate Keep a Changelog Format
-description: Validates the given file matches the Keep a Changelog spec and reports any issues if not.
-
-# Define your inputs here.
+description: Validates that changelogs follow the Keep a Changelog format and that pull requests add new entries to them.
 inputs:
   changelog_files:
-    description: The changelog file(s) to check
+    description: |
+      The changelog files to check, one glob pattern per line. Every pattern must match at least one file.
     required: false
     default: "**/CHANGELOG.md"
   validate_contents:
-    description: TODO
+    description: |
+      Whether to check that each changelog follows the Keep a Changelog format.
     required: false
     default: "true"
   validate_unreleased:
-    description: TODO
+    description: |
+      Whether to check that at least one of the changelogs has new entries in its Unreleased section compared to the pull request's base branch. Skipped for events other than pull requests.
     required: false
     default: "true"
-
 runs:
   using: docker
   image: Dockerfile
-  args: []

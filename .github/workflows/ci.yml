@@ -30,10 +30,10 @@ jobs:
         uses: Swatinem/rust-cache@v2.7.7
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- --deny warnings
+        run: cargo clippy --workspace --all-targets --all-features -- --deny warnings
 
       - name: rustfmt
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
       - name: Check docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
@@ -52,4 +52,4 @@ jobs:
         uses: Swatinem/rust-cache@v2.7.7
 
       - name: Test
-        run: cargo test --all-features
+        run: cargo test --workspace --all-features
