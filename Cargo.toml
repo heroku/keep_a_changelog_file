@@ -1,13 +1,13 @@
 [package]
 name = "keep_a_changelog_file"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read and write changelog files using the Keep a Changelog format"
 repository = "https://github.com/heroku/keep_a_changelog"
 license = "Apache-2.0"
 keywords = ["keep-a-changelog", "changelog", "serialize", "deserialize"]
 categories = ["parser-implementations", "parsing"]
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 exclude = [
     ".idea",
     ".github",
@@ -17,8 +17,7 @@ exclude = [
 [dependencies]
 chrono = "0.4"
 indexmap = "2"
-markdown = { git = "https://github.com/wooorm/markdown-rs.git", branch = "main" }
-mdast_util_to_markdown = { git = "https://github.com/wooorm/markdown-rs.git", branch = "main" }
+markdown = "1.0.0"
 regex-lite = "0.1"
 semver = "1"
 thiserror = "2"
@@ -42,6 +41,10 @@ enum_variant_names = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 module_name_repetitions = "allow"
+
+# markdown parsing is slow in unoptimized builds which makes the round-trip tests take much longer
+[profile.dev.package.markdown]
+opt-level = 3
 
 [profile.release]
 strip = true

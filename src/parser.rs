@@ -108,6 +108,7 @@ impl Tree {
         }
 
         validate_release_links(self, &mut errors);
+        validate_release_order(self, &mut errors);
 
         errors
     }
@@ -156,14 +157,14 @@ impl Tree {
             .into_iter()
     }
 
-    fn position(&self) -> Position {
+    pub(crate) fn position(&self) -> Position {
         let mut positions = self.child_iter().filter_map(|item| match item {
             Child::Markdown(node) => node.position(),
             Child::Dummy(position) => Some(position),
             Child::Tree(_) => None,
         });
         let first = positions.next().unwrap_or(&DEFAULT_POSITION);
-        let last = positions.last().unwrap_or(first);
+        let last = positions.next_back().unwrap_or(first);
         Position::new(
             first.start.line,
             first.start.column,
@@ -237,6 +238,33 @@ fn validate_release_links(tree: &Tree, errors: &mut Vec<Diagnostic>) {
     });
 }
 
+/// The latest version comes first. Releases must be in descending order by version and by date.
+fn validate_release_order(tree: &Tree, errors: &mut Vec<Diagnostic>) {
+    let mut previous: Option<(&ReleaseVersion, &ReleaseDate)> = None;
+    for tree in tree.tree_iter() {
+        let TreeKind::ReleaseHeader(version, date, _) = &tree.kind else {
+            continue;
+        };
+        if let Some((previous_version, previous_date)) = previous {
+            if version > previous_version {
+                errors.push(Diagnostic::new(
+                    format!("Release {version} must be listed before release {previous_version} (releases must be ordered from newest to oldest version)"),
+                    tree.position(),
+                ));
+            } else if date > previous_date {
+                errors.push(Diagnostic::new(
+                    format!("Release {version} ({date}) must not be dated after release {previous_version} ({previous_date}) which is listed before it (releases must be ordered from newest to oldest date)"),
+                    tree.position(),
+                ));
+            }
+        }
+        // duplicates are reported separately so keep comparing against the larger version
+        if previous.is_none_or(|(previous_version, _)| version < previous_version) {
+            previous = Some((version, date));
+        }
+    }
+}
+
 fn validate_change_groups(tree: &Tree, errors: &mut Vec<Diagnostic>) {
     let mut change_groups = HashSet::new();
     for tree in tree.tree_iter() {
@@ -252,8 +280,16 @@ fn validate_change_groups(tree: &Tree, errors: &mut Vec<Diagnostic>) {
         }
     }
 
+    // a release with no change groups that already reports an error (e.g., a list of changes
+    // with no change group header) doesn't need a second error for the same problem
+    let has_error = || {
+        tree.tree_children()
+            .any(|child| matches!(child.kind, TreeKind::Error(_)))
+    };
+
     if tree.kind == TreeKind::Release
         && change_groups.is_empty()
+        && !has_error()
         && !tree.children.iter().any(|child| {
             matches!(
                 child,
@@ -273,12 +309,12 @@ fn validate_change_groups(tree: &Tree, errors: &mut Vec<Diagnostic>) {
 }
 
 /// Describes a problem or hint for a piece of the changelog document.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Clone)]
 pub struct Diagnostic {
     /// The message associated with this diagnostic.
     pub message: String,
     /// Location of the diagnostic in a changelog document.
-    pub position: Position,
+    pub position: crate::Position,
 }
 
 impl Display for Diagnostic {
@@ -295,7 +331,18 @@ impl Display for Diagnostic {
 
 impl Diagnostic {
     fn new(message: String, position: Position) -> Self {
-        Self { message, position }
+        Self {
+            message,
+            position: position.into(),
+        }
+    }
+
+    /// Reported when a syntax tree without errors doesn't have the expected structure.
+    pub(crate) fn internal_error(tree: &Tree) -> Self {
+        Self::new(
+            format!("Internal parser error - please report this as a bug with the changelog that caused it.\n\n{tree:?}"),
+            tree.position(),
+        )
     }
 }
 
@@ -358,7 +405,8 @@ pub(crate) enum ReleaseLinkType {
     Versioned(ReleaseVersion, ReleaseLink),
 }
 
-struct Parser {
+struct Parser<'a> {
+    source: &'a str,
     nodes: Vec<Node>,
     pos: usize,
     fuel: Cell<u32>,
@@ -366,8 +414,8 @@ struct Parser {
     doc_length: usize,
 }
 
-impl Parser {
-    fn new(contents: &str) -> Self {
+impl<'a> Parser<'a> {
+    fn new(contents: &'a str) -> Self {
         let nodes = to_mdast(contents, &ParseOptions::default())
             .ok()
             .map(|node| match node {
@@ -377,6 +425,7 @@ impl Parser {
             .unwrap_or_default();
 
         Self {
+            source: contents,
             nodes,
             pos: 0,
             fuel: Cell::new(256),
@@ -433,7 +482,7 @@ impl Parser {
         let tree = stack.pop().expect("stack should not be empty");
 
         // sanity check that we've consumed all nodes and events
-        assert!(stack.is_empty());
+        assert_eq!(stack.len(), 0, "stack should be empty");
         assert!(nodes.next().is_none());
 
         tree
@@ -462,10 +511,10 @@ impl Parser {
         self.pos += 1;
     }
 
-    fn advance_with_error(&mut self, error_fn: impl FnOnce(&Node) -> String) {
+    fn advance_with_error(&mut self, error_fn: impl FnOnce(&str) -> String) {
         assert!(!self.eof());
         let error_message = if let ParserToken::Value(node) = self.nth(0) {
-            error_fn(node)
+            error_fn(source_text(self.source, node))
         } else {
             unreachable!("This should never happen since we already asserted we aren't at eof")
         };
@@ -484,7 +533,7 @@ impl Parser {
         self.pos == self.nodes.len()
     }
 
-    fn nth(&self, lookahead: usize) -> ParserToken {
+    fn nth(&self, lookahead: usize) -> ParserToken<'_> {
         assert_ne!(self.fuel.get(), 0, "parser is stuck");
         self.fuel.set(self.fuel.get() - 1);
         self.nodes
@@ -499,24 +548,26 @@ impl Parser {
         }
     }
 
-    fn at_any(&self, test_fns: &[fn(&Node) -> bool]) -> bool {
-        test_fns.iter().any(|f| self.at(*f))
-    }
-
-    fn eat(&mut self, test_fn: fn(&Node) -> bool) -> bool {
-        if self.at(test_fn) {
-            self.advance();
-            true
-        } else {
-            false
+    fn at_text(&self, test_fn: fn(&str) -> bool) -> bool {
+        match self.nth(0) {
+            ParserToken::Value(node) => test_fn(source_text(self.source, node)),
+            ParserToken::Eof => false,
         }
     }
 
-    fn expect(&mut self, test_fn: fn(&Node) -> bool, else_error: fn(&Node) -> String) {
-        if !self.eat(test_fn) {
-            if let ParserToken::Value(_) = self.nth(0) {
-                self.advance_with_error(else_error);
-            }
+    fn expect(&mut self, test_fn: fn(&Node) -> bool, else_error: fn(&str) -> String) {
+        if self.at(test_fn) {
+            self.advance();
+        } else if !self.eof() {
+            self.advance_with_error(else_error);
+        }
+    }
+
+    fn expect_text(&mut self, test_fn: fn(&str) -> bool, else_error: fn(&str) -> String) {
+        if self.at_text(test_fn) {
+            self.advance();
+        } else if !self.eof() {
+            self.advance_with_error(else_error);
         }
     }
 }
@@ -536,20 +587,16 @@ fn get_dummy_node_position(position_before: Option<&Position>, doc_length: usize
     }
 }
 
-fn to_markdown(node: &Node) -> String {
-    mdast_util_to_markdown::to_markdown(node).map_or_else(
-        |message| format!("Error converting node to markdown - {message}"),
-        |s| s.trim_end().to_string(),
-    )
+/// The exact text from the changelog document that produced the given node.
+pub(crate) fn source_text<'a>(source: &'a str, node: &Node) -> &'a str {
+    node.position()
+        .and_then(|position| source.get(position.start.offset..position.end.offset))
+        .unwrap_or_default()
 }
 
-fn matches_markdown(node: &Node, markdown: &str) -> bool {
-    mdast_util_to_markdown::to_markdown(node)
-        .ok()
-        .is_some_and(|s| {
-            s.split_ascii_whitespace().collect::<Vec<_>>()
-                == markdown.split_ascii_whitespace().collect::<Vec<_>>()
-        })
+/// Compares text while ignoring differences in whitespace (e.g., where lines are wrapped).
+fn same_words(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
 }
 
 fn changelog_file(p: &mut Parser) {
@@ -559,17 +606,33 @@ fn changelog_file(p: &mut Parser) {
     about_format_text(p);
     unreleased(p);
     while !p.eof() {
-        if p.at(|node| matches!(node, Node::Heading(h) if h.depth == 2)) {
+        if p.at(is_h2) {
             release(p);
-        } else if p.at(|node| matches!(node, Node::Definition(_))) {
+        } else if p.at(is_definition) {
             release_link(p);
         } else {
-            p.advance_with_error(|node|
-                format!("Unexpected markdown - Expected either a Release Header or Release Link here but found:\n\n{}", to_markdown(node))
+            p.advance_with_error(|text|
+                format!("Unexpected markdown - Expected either a Release Header or Release Link here but found:\n\n{text}")
             );
         }
     }
     p.close(&m, TreeKind::ChangelogFile);
+}
+
+fn is_h2(node: &Node) -> bool {
+    matches!(node, Node::Heading(h) if h.depth == 2)
+}
+
+fn is_h3(node: &Node) -> bool {
+    matches!(node, Node::Heading(h) if h.depth == 3)
+}
+
+fn is_definition(node: &Node) -> bool {
+    matches!(node, Node::Definition(_))
+}
+
+fn is_list(node: &Node) -> bool {
+    matches!(node, Node::List(_))
 }
 
 fn title(p: &mut Parser) {
@@ -577,12 +640,7 @@ fn title(p: &mut Parser) {
         let m = p.open();
         p.expect(
             |node| node.to_string() == CHANGELOG_TITLE,
-            |node| {
-                format!(
-                    "Expected '# {CHANGELOG_TITLE}' but found '# {}'",
-                    node.to_string()
-                )
-            },
+            |text| format!("Expected '# {CHANGELOG_TITLE}' but found '{text}'"),
         );
         p.close(&m, TreeKind::Title);
     } else {
@@ -594,15 +652,14 @@ fn title(p: &mut Parser) {
 
 fn notable_changes_text(p: &mut Parser) {
     if p.at(|node| matches!(node, Node::Paragraph(_)))
-        && !p.at(|node| matches_markdown(node, ABOUT_FORMAT_TEXT))
+        && !p.at_text(|text| same_words(text, ABOUT_FORMAT_TEXT))
     {
         let m = p.open();
-        p.expect(
-            |node| node.to_string() == NOTABLE_CHANGES_TEXT,
-            |node| {
+        p.expect_text(
+            |text| same_words(text, NOTABLE_CHANGES_TEXT),
+            |text| {
                 format!(
-                    "Expected the following markdown:\n\n{NOTABLE_CHANGES_TEXT}\n\nbut was:\n\n{}",
-                    to_markdown(node)
+                    "Expected the following markdown:\n\n{NOTABLE_CHANGES_TEXT}\n\nbut was:\n\n{text}"
                 )
             },
         );
@@ -617,12 +674,11 @@ fn notable_changes_text(p: &mut Parser) {
 fn about_format_text(p: &mut Parser) {
     if p.at(|node| matches!(node, Node::Paragraph(_))) {
         let m = p.open();
-        p.expect(
-            |node| matches_markdown(node, ABOUT_FORMAT_TEXT),
-            |node| {
+        p.expect_text(
+            |text| same_words(text, ABOUT_FORMAT_TEXT),
+            |text| {
                 format!(
-                    "Expected the following markdown:\n\n{ABOUT_FORMAT_TEXT}\n\nbut was:\n\n{}",
-                    to_markdown(node)
+                    "Expected the following markdown:\n\n{ABOUT_FORMAT_TEXT}\n\nbut was:\n\n{text}"
                 )
             },
         );
@@ -635,37 +691,17 @@ fn about_format_text(p: &mut Parser) {
 }
 
 fn unreleased(p: &mut Parser) {
-    if p.at(|node| matches!(node, Node::Heading(h) if h.depth == 2))
-        && !p.at(|node| RELEASE_HEADER_REGEX.is_match(node.to_string().as_str()))
-    {
+    if p.at(is_h2) && !p.at(|node| RELEASE_HEADER_REGEX.is_match(&node.to_string())) {
         let m = p.open();
         {
             let m = p.open();
             p.expect(
-                |node| UNRELEASED_HEADER_REGEX.is_match(node.to_string().as_str()),
-                |node| {
-                    format!(
-                        "Expected '## {UNRELEASED_HEADER_TEXT}' but found '{}'",
-                        to_markdown(node)
-                    )
-                },
+                |node| UNRELEASED_HEADER_REGEX.is_match(&node.to_string()),
+                |text| format!("Expected '## {UNRELEASED_HEADER_TEXT}' but found '{text}'"),
             );
             p.close(&m, TreeKind::UnreleasedHeader);
         }
-
-        while !p.eof() {
-            if p.at(|node| matches!(node, Node::Heading(h) if h.depth == 3)) {
-                change_group(p);
-            } else if p.at_any(&[
-                |node| matches!(node, Node::Heading(h) if h.depth == 2),
-                |node| matches!(node, Node::Definition(_)),
-            ]) {
-                break;
-            } else {
-                p.advance_with_error(|node| format!("Unexpected markdown - '## {UNRELEASED_HEADER_TEXT}' should be followed by either a Change Group, Release, or Release Link but was:\n\n{}", to_markdown(node)));
-            }
-        }
-
+        change_groups(p, false);
         p.close(&m, TreeKind::Unreleased);
     } else {
         p.capture_missing_node(format!("The following markdown is missing:\n\n## {UNRELEASED_HEADER_TEXT}\n\nIt must appear after:\n\n{ABOUT_FORMAT_TEXT}"));
@@ -676,31 +712,52 @@ static UNRELEASED_HEADER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\[Unreleased]|Unreleased)$").expect("Should be a valid regex"));
 
 fn release(p: &mut Parser) {
-    if p.at(|node| matches!(node, Node::Heading(h) if h.depth == 2)) {
-        let m = p.open();
+    let m = p.open();
+    release_header(p);
+    change_groups(p, true);
+    p.close(&m, TreeKind::Release);
+}
 
-        release_header(p);
-
-        while !p.eof() {
-            if p.at(|node| matches!(node, Node::Heading(h) if h.depth == 3)) {
-                change_group(p);
-            } else if p.at_any(&[
-                |node| matches!(node, Node::Heading(h) if h.depth == 2),
-                |node| matches!(node, Node::Definition(_)),
-            ]) {
-                break;
-            } else {
-                p.advance_with_error(|node| format!("Unexpected markdown - Release should be followed by either a Change Group, Release, or Release Link but was:\n\n{}", to_markdown(node)));
-            }
+/// Parses the change groups that follow an Unreleased or Release header up until the next
+/// Release or Release Link.
+fn change_groups(p: &mut Parser, is_release: bool) {
+    let section = if is_release {
+        "Release".to_string()
+    } else {
+        format!("'## {UNRELEASED_HEADER_TEXT}'")
+    };
+    while !p.eof() {
+        if p.at(is_h3) {
+            change_group(p);
+        } else if p.at(is_h2) || p.at(is_definition) {
+            break;
+        } else if is_release && p.at_text(is_no_changes_list) {
+            p.advance_with_error(|text| {
+                format!("Releases without changes must be tagged with [NO CHANGES] (e.g., '## [1.0.0] - 2024-01-01 [NO CHANGES]') instead of listing:\n\n{text}")
+            });
+        } else if p.at(is_list) {
+            p.advance_with_error(|text| {
+                format!(
+                    "This list of changes must be placed under one of the following change group headings: {}\n\n{text}",
+                    format_change_group_headers()
+                )
+            });
+        } else {
+            p.advance_with_error(|text| format!("Unexpected markdown - {section} should be followed by either a Change Group, Release, or Release Link but was:\n\n{text}"));
         }
-
-        p.close(&m, TreeKind::Release);
     }
 }
 
+fn is_no_changes_list(text: &str) -> bool {
+    NO_CHANGES_LIST_REGEX.is_match(text.trim())
+}
+
+static NO_CHANGES_LIST_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[-*+]\s+(?i:no changes)\.?$").expect("Should be a valid regex"));
+
 fn release_header(p: &mut Parser) {
     if let ParserToken::Value(node) = p.nth(0) {
-        if let Some(captures) = RELEASE_HEADER_REGEX.captures(node.to_string().as_str()) {
+        if let Some(captures) = RELEASE_HEADER_REGEX.captures(&node.to_string()) {
             let release_version = match captures["version"].parse::<ReleaseVersion>() {
                 Ok(v) => v,
                 Err(e) => {
@@ -742,67 +799,49 @@ fn release_header(p: &mut Parser) {
                 TreeKind::ReleaseHeader(release_version, release_date, release_tag),
             );
         } else {
-            p.advance_with_error(|node| format!(
-                "Expected Release Header with the format '[<semver>] - <YYYY>-<MM>-<DD> - [<tag>]' but found '{}'",
-                to_markdown(node)
+            p.advance_with_error(|text| format!(
+                "Expected Release Header with the format '[<semver>] - <YYYY>-<MM>-<DD> [<tag>]' but found '{text}'"
             ));
         }
     }
 }
 
 static RELEASE_HEADER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[?(?P<version>[^]\s-]+)]?\s+-\s+(?P<release_date>[^\s]+)(?:\s+\[(?P<tag>.+)])?$")
+    Regex::new(r"^\[?(?P<version>[^]\s]+?)]?\s+-\s+(?P<release_date>\S+)(?:\s+\[(?P<tag>.+)])?$")
         .expect("Should be a valid regex")
 });
 
 fn change_group(p: &mut Parser) {
-    if p.at(|node| matches!(node, Node::Heading(h) if h.depth == 3)) {
+    let m = p.open();
+
+    change_group_header(p);
+
+    if p.at(is_list) {
         let m = p.open();
-
-        change_group_header(p);
-
-        if p.at(|node| matches!(node, Node::List(_))) {
-            let m = p.open();
-            p.advance();
-            p.close(&m, TreeKind::ChangeGroupList);
-        } else {
-            p.capture_missing_node("Change Group is missing the required list of changes");
-        }
-
-        p.close(&m, TreeKind::ChangeGroup);
+        p.advance();
+        p.close(&m, TreeKind::ChangeGroupList);
     } else {
-        p.capture_missing_node(format!(
-            "Missing one of the following change groups: {}",
-            format_change_group_headers()
-        ));
+        p.capture_missing_node("Change Group is missing the required list of changes");
     }
+
+    p.close(&m, TreeKind::ChangeGroup);
 }
 
 fn change_group_header(p: &mut Parser) {
     if let ParserToken::Value(node) = p.nth(0) {
-        let Ok(change_group) = ChangeGroup::from_str(node.to_string().as_str()) else {
-            p.advance_with_error(|node| {
-                format!(
-                    "Expected one of the following change groups:\n\n{}\n\nbut found:\n\n{}",
-                    format_change_group_headers(),
-                    to_markdown(node)
-                )
-            });
+        if let Ok(change_group) = ChangeGroup::from_str(&node.to_string()) {
+            let m = p.open();
+            p.advance();
+            p.close(&m, TreeKind::ChangeGroupHeader(change_group));
             return;
-        };
-
-        let m = p.open();
-        p.advance();
-        p.close(&m, TreeKind::ChangeGroupHeader(change_group));
-    } else {
-        p.advance_with_error(|node| {
-            format!(
-                "Expected one of the following change groups:\n\n{}\n\nbut found:\n\n{}",
-                format_change_group_headers(),
-                to_markdown(node)
-            )
-        });
+        }
     }
+    p.advance_with_error(|text| {
+        format!(
+            "Expected one of the following change groups:\n\n{}\n\nbut found:\n\n{text}",
+            format_change_group_headers(),
+        )
+    });
 }
 
 fn format_change_group_headers() -> String {
@@ -822,7 +861,8 @@ fn format_change_group_headers() -> String {
 
 fn release_link(p: &mut Parser) {
     if let ParserToken::Value(Node::Definition(def)) = p.nth(0) {
-        let identifier = def.identifier.clone();
+        // the label preserves the original casing, the identifier is normalized
+        let identifier = def.label.clone().unwrap_or_else(|| def.identifier.clone());
         let url = def.url.clone();
 
         let release_link = match ReleaseLink::from_str(&url) {
@@ -833,28 +873,25 @@ fn release_link(p: &mut Parser) {
             }
         };
 
-        let release_link_version =
-            if identifier.to_lowercase() == UNRELEASED_HEADER_TEXT.to_lowercase() {
-                ReleaseLinkType::Unreleased(release_link)
-            } else {
-                match ReleaseVersion::from_str(&identifier) {
-                    Ok(v) => ReleaseLinkType::Versioned(v, release_link),
-                    Err(e) => {
-                        p.advance_with_error(|_| {
-                            format!("Invalid version '{identifier}' in release link - {e}")
-                        });
-                        return;
-                    }
+        let release_link_version = if identifier.eq_ignore_ascii_case(UNRELEASED_HEADER_TEXT) {
+            ReleaseLinkType::Unreleased(release_link)
+        } else {
+            match ReleaseVersion::from_str(&identifier) {
+                Ok(v) => ReleaseLinkType::Versioned(v, release_link),
+                Err(e) => {
+                    p.advance_with_error(|_| {
+                        format!("Invalid version '{identifier}' in release link - {e}")
+                    });
+                    return;
                 }
-            };
+            }
+        };
 
         let m = p.open();
         p.advance();
         p.close(&m, TreeKind::ReleaseLink(release_link_version));
     } else {
-        p.advance_with_error(|node| {
-            format!("Expected Release Link but found:\n\n{}", to_markdown(node))
-        });
+        p.advance_with_error(|text| format!("Expected Release Link but found:\n\n{text}"));
     }
 }
 
@@ -1125,7 +1162,7 @@ mod tests {
                     expected_about_format(),
                     expected_unreleased_with_change_groups(vec![
                         expected_markdown_error(
-                            format!("Unexpected markdown - '## {UNRELEASED_HEADER_TEXT}' should be followed by either a Change Group, Release, or Release Link but was:\n\n* test change"),
+                            format!("This list of changes must be placed under one of the following change group headings: {}\n\n- test change", format_change_group_headers()),
                             |node| matches!(node, Node::List(_)),
                         )
                     ]),
@@ -1470,7 +1507,7 @@ mod tests {
                     expected_unreleased_with_no_change_groups(),
                     ExpectChild::tree(TreeKind::Release, vec![
                         expected_markdown_error(
-                            "Expected Release Header with the format '[<semver>] - <YYYY>-<MM>-<DD> - [<tag>]' but found '## bad header'",
+                            "Expected Release Header with the format '[<semver>] - <YYYY>-<MM>-<DD> [<tag>]' but found '## bad header'",
                             |node| matches!(node, Node::Heading(h) if h.depth == 2),
                         )
                     ]),
@@ -1830,7 +1867,7 @@ mod tests {
         ExpectChild::tree(
             TreeKind::NotableChanges,
             vec![ExpectChild::Markdown(|node| {
-                matches!(node, Node::Paragraph(_)) && to_markdown(node) == NOTABLE_CHANGES_TEXT
+                matches!(node, Node::Paragraph(_))
             })],
         )
     }
@@ -1839,7 +1876,7 @@ mod tests {
         ExpectChild::tree(
             TreeKind::AboutFormat,
             vec![ExpectChild::Markdown(|node| {
-                matches!(node, Node::Paragraph(_)) && to_markdown(node) == ABOUT_FORMAT_TEXT
+                matches!(node, Node::Paragraph(_))
             })],
         )
     }

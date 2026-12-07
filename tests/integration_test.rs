@@ -4,7 +4,8 @@
 
 use indoc::indoc;
 use keep_a_changelog_file::{
-    ChangeGroup, Changelog, Changes, PromoteOptions, Release, ReleaseVersion, Unreleased,
+    ChangeGroup, Changelog, Changes, PromoteOptions, PromoteUnreleasedError, Release, ReleaseTag,
+    ReleaseVersion, Unreleased,
 };
 
 #[test]
@@ -196,7 +197,7 @@ fn test_release_v1_0_0() {
                     "Rewrite \"What makes unicorns cry?\" section.",
                     "Rewrite \"Ignoring Deprecations\" sub-section to clarify the ideal\n  scenario.",
                     "Improve \"Commit log diffs\" sub-section to further argument against\n  them.",
-                    "Merge \"Why can’t people just use a git log diff?\" with \"Commit log\n  diffs\".",
+                    "Merge \"Why can’t people just use a git log diff?\" with \"Commit log\n    diffs\".",
                     "Fix typos in Simplified Chinese and Traditional Chinese translations.",
                     "Fix typos in Brazilian Portuguese translation.",
                     "Fix typos in Turkish translation.",
@@ -754,6 +755,77 @@ fn promoting_unreleased_to_existing_version() {
         );
 
     assert!(changelog.promote_unreleased(&promote_options).is_err());
+}
+
+fn changelog_with_release(unreleased: &str) -> Changelog {
+    format!(
+        "{}## [Unreleased]\n\n{unreleased}## [1.0.0] - 2024-06-01\n\n### Fixed\n\n- Fixed feature Y\n",
+        indoc! { "
+            # Changelog
+
+            All notable changes to this project will be documented in this file.
+
+            The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+            and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+        " }
+    )
+    .parse()
+    .unwrap()
+}
+
+#[test]
+fn promoting_unreleased_to_an_older_version() {
+    let mut changelog = changelog_with_release("### Added\n\n- Added feature X\n\n");
+    let original = changelog.clone();
+    let error = changelog
+        .promote_unreleased(&PromoteOptions::new("0.9.0".parse().unwrap()))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        PromoteUnreleasedError::VersionOlderThanLatestRelease { .. }
+    ));
+    assert_eq!(changelog, original);
+}
+
+#[test]
+fn promoting_unreleased_with_an_older_date() {
+    let mut changelog = changelog_with_release("### Added\n\n- Added feature X\n\n");
+    let original = changelog.clone();
+    let error = changelog
+        .promote_unreleased(
+            &PromoteOptions::new("1.1.0".parse().unwrap()).with_date("2024-05-31".parse().unwrap()),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        PromoteUnreleasedError::DateOlderThanLatestRelease { .. }
+    ));
+    assert_eq!(changelog, original);
+}
+
+#[test]
+fn promoting_unreleased_with_no_changes() {
+    let mut changelog = changelog_with_release("");
+    let error = changelog
+        .promote_unreleased(&PromoteOptions::new("1.1.0".parse().unwrap()))
+        .unwrap_err();
+    assert!(matches!(error, PromoteUnreleasedError::NoChanges(_)));
+
+    changelog
+        .promote_unreleased(
+            &PromoteOptions::new("1.1.0".parse().unwrap())
+                .with_date("2024-06-01".parse().unwrap())
+                .with_tag(ReleaseTag::NoChanges),
+        )
+        .unwrap();
+    assert_eq!(
+        changelog.to_string().parse::<Changelog>().unwrap(),
+        changelog
+    );
+    assert!(changelog
+        .to_string()
+        .contains("## [1.1.0] - 2024-06-01 [NO CHANGES]\n\n## [1.0.0]"));
 }
 
 #[test]

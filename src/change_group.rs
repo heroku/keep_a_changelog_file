@@ -3,7 +3,7 @@ use std::str::FromStr;
 use thiserror::Error;
 
 /// Changes in a release are grouped into one of several types.
-#[derive(Debug, Eq, PartialEq, Hash, Clone)]
+#[derive(Debug, Eq, PartialEq, Hash, Clone, Copy)]
 pub enum ChangeGroup {
     /// For new features.
     Added,
@@ -32,8 +32,9 @@ impl Display for ChangeGroup {
     }
 }
 
+/// Error for when a change group cannot be parsed.
 #[derive(Debug, Error)]
-#[error("Could not parse release tag '{0}'\nExpected: Added | Changed | Deprecated | Removed | Fixed | Security")]
+#[error("Could not parse change group '{0}'\nExpected: Added | Changed | Deprecated | Removed | Fixed | Security")]
 pub struct ParseChangeGroupError(String);
 
 impl FromStr for ChangeGroup {
