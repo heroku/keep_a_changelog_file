@@ -24,3 +24,11 @@ updates:
       - "dependencies"
       - "github actions"
       - "skip changelog"
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    labels:
+      - "dependencies"
+      - "docker"
+      - "skip changelog"

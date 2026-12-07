@@ -30,7 +30,7 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.3
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- --deny warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- --deny warnings
 
       - name: rustfmt
         run: cargo fmt --all -- --check
