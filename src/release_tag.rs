@@ -6,7 +6,7 @@ use thiserror::Error;
 /// - If a release was yanked due to a serious bug or security issue.
 /// - If a release version was bumped but there were no changes which can be common in projects that
 ///   use a fixed version strategy to release a set of artifacts.
-#[derive(Debug, Eq, PartialEq, Clone)]
+#[derive(Debug, Eq, PartialEq, Hash, Clone, Copy)]
 pub enum ReleaseTag {
     /// A yanked release.
     Yanked,
@@ -23,6 +23,7 @@ impl Display for ReleaseTag {
     }
 }
 
+/// Error for when a release tag cannot be parsed.
 #[derive(Debug, Error)]
 #[error("Could not parse release tag '{0}'\nExpected: YANKED | NO CHANGES")]
 pub struct ParseReleaseTagError(String);

@@ -3,7 +3,7 @@ use std::str::FromStr;
 use thiserror::Error;
 
 /// Changes in a release are grouped into one of several types.
-#[derive(Debug, Eq, PartialEq, Hash, Clone)]
+#[derive(Debug, Eq, PartialEq, Hash, Clone, Copy)]
 pub enum ChangeGroup {
     /// For new features.
     Added,
@@ -32,21 +32,22 @@ impl Display for ChangeGroup {
     }
 }
 
+/// Error for when a change group cannot be parsed.
 #[derive(Debug, Error)]
-#[error("Could not parse release tag '{0}'\nExpected: Added | Changed | Deprecated | Removed | Fixed | Security")]
+#[error("Could not parse change group '{0}'\nExpected: Added | Changed | Deprecated | Removed | Fixed | Security")]
 pub struct ParseChangeGroupError(String);
 
 impl FromStr for ChangeGroup {
     type Err = ParseChangeGroupError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_lowercase().as_str() {
-            "added" => Ok(ChangeGroup::Added),
-            "changed" => Ok(ChangeGroup::Changed),
-            "deprecated" => Ok(ChangeGroup::Deprecated),
-            "removed" => Ok(ChangeGroup::Removed),
-            "fixed" => Ok(ChangeGroup::Fixed),
-            "security" => Ok(ChangeGroup::Security),
+        match value {
+            "Added" => Ok(ChangeGroup::Added),
+            "Changed" => Ok(ChangeGroup::Changed),
+            "Deprecated" => Ok(ChangeGroup::Deprecated),
+            "Removed" => Ok(ChangeGroup::Removed),
+            "Fixed" => Ok(ChangeGroup::Fixed),
+            "Security" => Ok(ChangeGroup::Security),
             _ => Err(ParseChangeGroupError(value.to_string())),
         }
     }
