@@ -194,7 +194,7 @@ fn validate_release_links(tree: &Tree, errors: &mut Vec<Diagnostic>) {
                 match release_and_link_map.get(release_version) {
                     Some((Some(_), _)) => {
                         errors.push(Diagnostic::new(
-                            format!("Duplicate release version '{release_version}' found"),
+                            format!("Duplicate release `{release_version}`"),
                             tree.position().clone(),
                         ));
                     }
@@ -210,7 +210,7 @@ fn validate_release_links(tree: &Tree, errors: &mut Vec<Diagnostic>) {
                 match release_and_link_map.get(release_version) {
                     Some((_, Some(_))) => {
                         errors.push(Diagnostic::new(
-                            format!("Duplicate release version link '{release_version}' found"),
+                            format!("Duplicate release link for `{release_version}`"),
                             tree.position().clone(),
                         ));
                     }
@@ -231,7 +231,7 @@ fn validate_release_links(tree: &Tree, errors: &mut Vec<Diagnostic>) {
     release_and_link_map.values().for_each(|entry| {
         if let (None, Some(release_link)) = entry {
             errors.push(Diagnostic::new(
-                "Release link version does not match any listed releases".to_string(),
+                "Release link does not match any of the listed releases".to_string(),
                 release_link.position().clone(),
             ));
         }
@@ -271,7 +271,7 @@ fn validate_change_groups(tree: &Tree, errors: &mut Vec<Diagnostic>) {
         if let TreeKind::ChangeGroupHeader(change_group) = &tree.kind {
             if change_groups.contains(change_group) {
                 errors.push(Diagnostic::new(
-                    "Duplicate change group found".to_string(),
+                    format!("Duplicate change group `### {change_group}`"),
                     tree.position().clone(),
                 ));
             } else {
@@ -281,30 +281,41 @@ fn validate_change_groups(tree: &Tree, errors: &mut Vec<Diagnostic>) {
     }
 
     // a release with no change groups that already reports an error (e.g., a list of changes
-    // with no change group header) doesn't need a second error for the same problem
-    let has_error = || {
-        tree.tree_children()
+    // with no change group header or a misspelled one) doesn't need a second error for the same
+    // problem
+    if tree.kind != TreeKind::Release
+        || !change_groups.is_empty()
+        || tree
+            .tree_iter()
             .any(|child| matches!(child.kind, TreeKind::Error(_)))
-    };
-
-    if tree.kind == TreeKind::Release
-        && change_groups.is_empty()
-        && !has_error()
-        && !tree.children.iter().any(|child| {
-            matches!(
-                child,
-                Child::Tree(Tree {
-                    kind: TreeKind::ReleaseHeader(_, _, Some(ReleaseTag::NoChanges)),
-                    ..
-                })
-            )
-        })
     {
-        errors.push(Diagnostic::new(
-            "Release must have at least one change group listed or be tagged with [NO CHANGES]"
-                .to_string(),
-            tree.position().clone(),
-        ));
+        return;
+    }
+    for header in tree.tree_children() {
+        if let TreeKind::ReleaseHeader(version, date, tag) = &header.kind {
+            if tag != &Some(ReleaseTag::NoChanges) {
+                errors.push(Diagnostic::new(
+                    format!("Release {version} has no changes. List its changes under a change group (e.g., `### Added`) or tag it with `[NO CHANGES]`: `## [{version}] - {date} [NO CHANGES]`"),
+                    header.position(),
+                ));
+            }
+        }
+    }
+}
+
+/// Formats text from the document for use in a single line message.
+fn quote(text: &str) -> String {
+    const MAX_LENGTH: usize = 80;
+    let mut lines = text.trim().lines();
+    let first_line = lines.next().unwrap_or_default().trim_end();
+    let mut quoted = first_line.chars().take(MAX_LENGTH).collect::<String>();
+    if quoted.len() < first_line.len() || lines.next().is_some() {
+        quoted.push('…');
+    }
+    if quoted.contains('`') {
+        format!("`` {quoted} ``")
+    } else {
+        format!("`{quoted}`")
     }
 }
 
@@ -612,7 +623,7 @@ fn changelog_file(p: &mut Parser) {
             release_link(p);
         } else {
             p.advance_with_error(|text|
-                format!("Unexpected markdown - Expected either a Release Header or Release Link here but found:\n\n{text}")
+                format!("Expected a release header (e.g., `## [1.0.0] - 2024-01-01`) or release link (e.g., `[1.0.0]: https://…`) but found {}", quote(text))
             );
         }
     }
@@ -640,12 +651,12 @@ fn title(p: &mut Parser) {
         let m = p.open();
         p.expect(
             |node| node.to_string() == CHANGELOG_TITLE,
-            |text| format!("Expected '# {CHANGELOG_TITLE}' but found '{text}'"),
+            |text| format!("Expected `# {CHANGELOG_TITLE}` but found {}", quote(text)),
         );
         p.close(&m, TreeKind::Title);
     } else {
         p.capture_missing_node(format!(
-            "The following markdown is missing:\n\n# {CHANGELOG_TITLE}\n\nIt must appear at the start of the document."
+            "Missing the `# {CHANGELOG_TITLE}` title at the start of the document"
         ));
     }
 }
@@ -659,14 +670,17 @@ fn notable_changes_text(p: &mut Parser) {
             |text| same_words(text, NOTABLE_CHANGES_TEXT),
             |text| {
                 format!(
-                    "Expected the following markdown:\n\n{NOTABLE_CHANGES_TEXT}\n\nbut was:\n\n{text}"
+                    "Expected the paragraph {} but found {}",
+                    quote(NOTABLE_CHANGES_TEXT),
+                    quote(text)
                 )
             },
         );
         p.close(&m, TreeKind::NotableChanges);
     } else {
         p.capture_missing_node(format!(
-            "The following markdown is missing:\n\n{NOTABLE_CHANGES_TEXT}\n\nIt must appear after:\n\n# {CHANGELOG_TITLE}"
+            "Missing the paragraph {} after the `# {CHANGELOG_TITLE}` title",
+            quote(NOTABLE_CHANGES_TEXT)
         ));
     }
 }
@@ -678,14 +692,18 @@ fn about_format_text(p: &mut Parser) {
             |text| same_words(text, ABOUT_FORMAT_TEXT),
             |text| {
                 format!(
-                    "Expected the following markdown:\n\n{ABOUT_FORMAT_TEXT}\n\nbut was:\n\n{text}"
+                    "Expected the paragraph {} but found {}",
+                    quote(ABOUT_FORMAT_TEXT),
+                    quote(text)
                 )
             },
         );
         p.close(&m, TreeKind::AboutFormat);
     } else {
         p.capture_missing_node(format!(
-            "The following markdown is missing:\n\n{ABOUT_FORMAT_TEXT}\n\nIt must appear after:\n\n{NOTABLE_CHANGES_TEXT}"
+            "Missing the paragraph {} after {}",
+            quote(ABOUT_FORMAT_TEXT),
+            quote(NOTABLE_CHANGES_TEXT)
         ));
     }
 }
@@ -697,14 +715,22 @@ fn unreleased(p: &mut Parser) {
             let m = p.open();
             p.expect(
                 |node| UNRELEASED_HEADER_REGEX.is_match(&node.to_string()),
-                |text| format!("Expected '## {UNRELEASED_HEADER_TEXT}' but found '{text}'"),
+                |text| {
+                    format!(
+                        "Expected `## [{UNRELEASED_HEADER_TEXT}]` but found {}",
+                        quote(text)
+                    )
+                },
             );
             p.close(&m, TreeKind::UnreleasedHeader);
         }
         change_groups(p, false);
         p.close(&m, TreeKind::Unreleased);
     } else {
-        p.capture_missing_node(format!("The following markdown is missing:\n\n## {UNRELEASED_HEADER_TEXT}\n\nIt must appear after:\n\n{ABOUT_FORMAT_TEXT}"));
+        p.capture_missing_node(format!(
+            "Missing the `## [{UNRELEASED_HEADER_TEXT}]` section after the paragraph {}",
+            quote(ABOUT_FORMAT_TEXT)
+        ));
     }
 }
 
@@ -722,9 +748,9 @@ fn release(p: &mut Parser) {
 /// Release or Release Link.
 fn change_groups(p: &mut Parser, is_release: bool) {
     let section = if is_release {
-        "Release".to_string()
+        "a release header".to_string()
     } else {
-        format!("'## {UNRELEASED_HEADER_TEXT}'")
+        format!("`## [{UNRELEASED_HEADER_TEXT}]`")
     };
     while !p.eof() {
         if p.at(is_h3) {
@@ -733,17 +759,22 @@ fn change_groups(p: &mut Parser, is_release: bool) {
             break;
         } else if is_release && p.at_text(is_no_changes_list) {
             p.advance_with_error(|text| {
-                format!("Releases without changes must be tagged with [NO CHANGES] (e.g., '## [1.0.0] - 2024-01-01 [NO CHANGES]') instead of listing:\n\n{text}")
+                format!("Releases without changes must be tagged with `[NO CHANGES]` (e.g., `## [1.0.0] - 2024-01-01 [NO CHANGES]`) instead of listing {}", quote(text))
             });
         } else if p.at(is_list) {
-            p.advance_with_error(|text| {
+            p.advance_with_error(|_| {
                 format!(
-                    "This list of changes must be placed under one of the following change group headings: {}\n\n{text}",
+                    "Changes must be listed under a change group heading: {}",
                     format_change_group_headers()
                 )
             });
         } else {
-            p.advance_with_error(|text| format!("Unexpected markdown - {section} should be followed by either a Change Group, Release, or Release Link but was:\n\n{text}"));
+            p.advance_with_error(|text| {
+                format!(
+                    "Expected a change group, release, or release link after {section} but found {}",
+                    quote(text)
+                )
+            });
         }
     }
 }
@@ -758,36 +789,37 @@ static NO_CHANGES_LIST_REGEX: LazyLock<Regex> =
 fn release_header(p: &mut Parser) {
     if let ParserToken::Value(node) = p.nth(0) {
         if let Some(captures) = RELEASE_HEADER_REGEX.captures(&node.to_string()) {
-            let release_version = match captures["version"].parse::<ReleaseVersion>() {
-                Ok(v) => v,
-                Err(e) => {
-                    p.advance_with_error(|_| {
-                        format!("Invalid release version '{}' - {e}", &captures["version"])
-                    });
-                    return;
-                }
+            let Ok(release_version) = captures["version"].parse::<ReleaseVersion>() else {
+                p.advance_with_error(|_| {
+                    format!(
+                        "Invalid release version `{}`, expected a semantic version (e.g., `1.0.0`)",
+                        &captures["version"]
+                    )
+                });
+                return;
             };
 
-            let release_date = match captures["release_date"].parse::<ReleaseDate>() {
-                Ok(v) => v,
-                Err(e) => {
-                    p.advance_with_error(|_| {
-                        format!("Invalid release date '{}' - {e}", &captures["release_date"])
-                    });
-                    return;
-                }
+            let Ok(release_date) = captures["release_date"].parse::<ReleaseDate>() else {
+                p.advance_with_error(|_| {
+                    format!(
+                        "Invalid release date `{}`, expected a date formatted as `YYYY-MM-DD`",
+                        &captures["release_date"]
+                    )
+                });
+                return;
             };
 
             let release_tag = if let Some(tag_value) = captures.name("tag") {
-                match tag_value.as_str().parse::<ReleaseTag>() {
-                    Ok(v) => Some(v),
-                    Err(e) => {
-                        p.advance_with_error(|_| {
-                            format!("Invalid release tag '{}' - {e}", &captures["tag"])
-                        });
-                        return;
-                    }
-                }
+                let Ok(release_tag) = tag_value.as_str().parse::<ReleaseTag>() else {
+                    p.advance_with_error(|_| {
+                        format!(
+                            "Invalid release tag `[{}]`, expected `[YANKED]` or `[NO CHANGES]`",
+                            &captures["tag"]
+                        )
+                    });
+                    return;
+                };
+                Some(release_tag)
             } else {
                 None
             };
@@ -799,9 +831,12 @@ fn release_header(p: &mut Parser) {
                 TreeKind::ReleaseHeader(release_version, release_date, release_tag),
             );
         } else {
-            p.advance_with_error(|text| format!(
-                "Expected Release Header with the format '[<semver>] - <YYYY>-<MM>-<DD> [<tag>]' but found '{text}'"
-            ));
+            p.advance_with_error(|text| {
+                format!(
+                    "Expected a release header formatted as `## [<version>] - <YYYY-MM-DD>` with an optional `[YANKED]` or `[NO CHANGES]` tag but found {}",
+                    quote(text)
+                )
+            });
         }
     }
 }
@@ -821,7 +856,7 @@ fn change_group(p: &mut Parser) {
         p.advance();
         p.close(&m, TreeKind::ChangeGroupList);
     } else {
-        p.capture_missing_node("Change Group is missing the required list of changes");
+        p.capture_missing_node("Change group is missing its list of changes");
     }
 
     p.close(&m, TreeKind::ChangeGroup);
@@ -838,7 +873,8 @@ fn change_group_header(p: &mut Parser) {
     }
     p.advance_with_error(|text| {
         format!(
-            "Expected one of the following change groups:\n\n{}\n\nbut found:\n\n{text}",
+            "Unknown change group {}, expected one of {}",
+            quote(text),
             format_change_group_headers(),
         )
     });
@@ -849,14 +885,15 @@ fn format_change_group_headers() -> String {
         ChangeGroup::Added,
         ChangeGroup::Changed,
         ChangeGroup::Deprecated,
-        ChangeGroup::Fixed,
         ChangeGroup::Removed,
+        ChangeGroup::Fixed,
         ChangeGroup::Security,
     ]
     .iter()
-    .map(|v| format!("### {v}"))
+    .map(|v| format!("`### {v}`"))
     .collect::<Vec<_>>()
     .join(", ")
+    .replacen(", `### Security`", ", or `### Security`", 1)
 }
 
 fn release_link(p: &mut Parser) {
@@ -865,40 +902,40 @@ fn release_link(p: &mut Parser) {
         let identifier = def.label.clone().unwrap_or_else(|| def.identifier.clone());
         let url = def.url.clone();
 
-        let release_link = match ReleaseLink::from_str(&url) {
-            Ok(v) => v,
-            Err(e) => {
-                p.advance_with_error(|_| format!("Invalid url '{url}' in release link - {e}"));
-                return;
-            }
+        let Ok(release_link) = ReleaseLink::from_str(&url) else {
+            p.advance_with_error(|_| format!("Invalid url `{url}` in release link"));
+            return;
         };
 
         let release_link_version = if identifier.eq_ignore_ascii_case(UNRELEASED_HEADER_TEXT) {
             ReleaseLinkType::Unreleased(release_link)
         } else {
-            match ReleaseVersion::from_str(&identifier) {
-                Ok(v) => ReleaseLinkType::Versioned(v, release_link),
-                Err(e) => {
-                    p.advance_with_error(|_| {
-                        format!("Invalid version '{identifier}' in release link - {e}")
-                    });
-                    return;
-                }
-            }
+            let Ok(version) = ReleaseVersion::from_str(&identifier) else {
+                p.advance_with_error(|_| {
+                    format!("Invalid version `{identifier}` in release link, expected a semantic version (e.g., `1.0.0`) or `unreleased`")
+                });
+                return;
+            };
+            ReleaseLinkType::Versioned(version, release_link)
         };
 
         let m = p.open();
         p.advance();
         p.close(&m, TreeKind::ReleaseLink(release_link_version));
     } else {
-        p.advance_with_error(|text| format!("Expected Release Link but found:\n\n{text}"));
+        p.advance_with_error(|text| {
+            format!(
+                "Expected a release link (e.g., `[1.0.0]: https://…`) but found {}",
+                quote(text)
+            )
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indoc::{formatdoc, indoc};
+    use indoc::formatdoc;
 
     #[test]
     fn test_empty_changelog_reports_all_required_information_as_missing() {
@@ -906,10 +943,10 @@ mod tests {
         assert_tree(
             &parsed_tree,
             ExpectTree::new(TreeKind::ChangelogFile, vec![
-                expected_dummy_error(format!("The following markdown is missing:\n\n# {CHANGELOG_TITLE}\n\nIt must appear at the start of the document.")),
-                expected_dummy_error(format!("The following markdown is missing:\n\n{NOTABLE_CHANGES_TEXT}\n\nIt must appear after:\n\n# {CHANGELOG_TITLE}")),
-                expected_dummy_error(format!("The following markdown is missing:\n\n{ABOUT_FORMAT_TEXT}\n\nIt must appear after:\n\n{NOTABLE_CHANGES_TEXT}")),
-                expected_dummy_error(format!("The following markdown is missing:\n\n## {UNRELEASED_HEADER_TEXT}\n\nIt must appear after:\n\n{ABOUT_FORMAT_TEXT}")),
+                expected_dummy_error(format!("Missing the `# {CHANGELOG_TITLE}` title at the start of the document")),
+                expected_dummy_error(format!("Missing the paragraph {} after the `# {CHANGELOG_TITLE}` title", quote(NOTABLE_CHANGES_TEXT))),
+                expected_dummy_error(format!("Missing the paragraph {} after {}", quote(ABOUT_FORMAT_TEXT), quote(NOTABLE_CHANGES_TEXT))),
+                expected_dummy_error(format!("Missing the `## [{UNRELEASED_HEADER_TEXT}]` section after the paragraph {}", quote(ABOUT_FORMAT_TEXT))),
             ]),
         );
     }
@@ -933,7 +970,7 @@ mod tests {
                     ExpectChild::tree(
                         TreeKind::Title,
                         vec![expected_markdown_error(
-                            format!("Expected '# {CHANGELOG_TITLE}' but found '# Chnglg'"),
+                            format!("Expected `# {CHANGELOG_TITLE}` but found `# Chnglg`"),
                             |node| matches!(node, Node::Heading(h) if h.depth == 1),
                         )],
                     ),
@@ -959,12 +996,12 @@ mod tests {
             ExpectTree::new(
                 TreeKind::ChangelogFile,
                 vec![
-                    expected_dummy_error(
-                        format!("The following markdown is missing:\n\n# {CHANGELOG_TITLE}\n\nIt must appear at the start of the document.")
-                    ),
+                    expected_dummy_error(format!(
+                        "Missing the `# {CHANGELOG_TITLE}` title at the start of the document"
+                    )),
                     expected_notable_changes(),
                     expected_about_format(),
-                    expected_unreleased_with_no_change_groups()
+                    expected_unreleased_with_no_change_groups(),
                 ],
             ),
         );
@@ -989,7 +1026,7 @@ mod tests {
                     expected_title(),
                     ExpectChild::tree(TreeKind::NotableChanges, vec![
                         expected_markdown_error(
-                            format!("Expected the following markdown:\n\n{NOTABLE_CHANGES_TEXT}\n\nbut was:\n\nNot the text that should be here."),
+                            format!("Expected the paragraph {} but found `Not the text that should be here.`", quote(NOTABLE_CHANGES_TEXT)),
                             |node| matches!(node, Node::Paragraph(_)),
                         )
                     ]),
@@ -1015,11 +1052,12 @@ mod tests {
                 TreeKind::ChangelogFile,
                 vec![
                     expected_title(),
-                    expected_dummy_error(
-                        format!("The following markdown is missing:\n\n{NOTABLE_CHANGES_TEXT}\n\nIt must appear after:\n\n# {CHANGELOG_TITLE}"),
-                    ),
+                    expected_dummy_error(format!(
+                        "Missing the paragraph {} after the `# {CHANGELOG_TITLE}` title",
+                        quote(NOTABLE_CHANGES_TEXT)
+                    )),
                     expected_about_format(),
-                    expected_unreleased_with_no_change_groups()
+                    expected_unreleased_with_no_change_groups(),
                 ],
             ),
         );
@@ -1045,7 +1083,7 @@ mod tests {
                     expected_notable_changes(),
                     ExpectChild::tree(TreeKind::AboutFormat, vec![
                         expected_markdown_error(
-                            format!("Expected the following markdown:\n\n{ABOUT_FORMAT_TEXT}\n\nbut was:\n\nNot the text that should be here."),
+                            format!("Expected the paragraph {} but found `Not the text that should be here.`", quote(ABOUT_FORMAT_TEXT)),
                             |node| matches!(node, Node::Paragraph(_)),
                         )
                     ]),
@@ -1071,10 +1109,12 @@ mod tests {
                 vec![
                     expected_title(),
                     expected_notable_changes(),
-                    expected_dummy_error(
-                        format!("The following markdown is missing:\n\n{ABOUT_FORMAT_TEXT}\n\nIt must appear after:\n\n{NOTABLE_CHANGES_TEXT}"),
-                    ),
-                    expected_unreleased_with_no_change_groups()
+                    expected_dummy_error(format!(
+                        "Missing the paragraph {} after {}",
+                        quote(ABOUT_FORMAT_TEXT),
+                        quote(NOTABLE_CHANGES_TEXT)
+                    )),
+                    expected_unreleased_with_no_change_groups(),
                 ],
             ),
         );
@@ -1105,7 +1145,7 @@ mod tests {
                             TreeKind::UnreleasedHeader,
                             vec![expected_markdown_error(
                                 format!(
-                                    "Expected '## {UNRELEASED_HEADER_TEXT}' but found '## Unrlsed'"
+                                    "Expected `## [{UNRELEASED_HEADER_TEXT}]` but found `## Unrlsed`"
                                 ),
                                 |node| matches!(node, Node::Heading(h) if h.depth == 2),
                             )],
@@ -1133,7 +1173,7 @@ mod tests {
                     expected_title(),
                     expected_notable_changes(),
                     expected_about_format(),
-                    expected_dummy_error(format!("The following markdown is missing:\n\n## {UNRELEASED_HEADER_TEXT}\n\nIt must appear after:\n\n{ABOUT_FORMAT_TEXT}"))
+                    expected_dummy_error(format!("Missing the `## [{UNRELEASED_HEADER_TEXT}]` section after the paragraph {}", quote(ABOUT_FORMAT_TEXT)))
                 ],
             ),
         );
@@ -1160,12 +1200,13 @@ mod tests {
                     expected_title(),
                     expected_notable_changes(),
                     expected_about_format(),
-                    expected_unreleased_with_change_groups(vec![
-                        expected_markdown_error(
-                            format!("This list of changes must be placed under one of the following change group headings: {}\n\n- test change", format_change_group_headers()),
-                            |node| matches!(node, Node::List(_)),
-                        )
-                    ]),
+                    expected_unreleased_with_change_groups(vec![expected_markdown_error(
+                        format!(
+                            "Changes must be listed under a change group heading: {}",
+                            format_change_group_headers()
+                        ),
+                        |node| matches!(node, Node::List(_)),
+                    )]),
                 ],
             ),
         );
@@ -1198,15 +1239,10 @@ mod tests {
                         TreeKind::ChangeGroup,
                         vec![
                             expected_markdown_error(
-                                indoc! { "
-                                    Expected one of the following change groups:
-    
-                                    ### Added, ### Changed, ### Deprecated, ### Fixed, ### Removed, ### Security
-    
-                                    but found:
-    
-                                    ### Chngd  
-                                " }.trim(),
+                                format!(
+                                    "Unknown change group `### Chngd`, expected one of {}",
+                                    format_change_group_headers()
+                                ),
                                 |node| matches!(node, Node::Heading(h) if h.depth == 3),
                             ),
                             expected_change_group_list(),
@@ -1238,41 +1274,39 @@ mod tests {
 
             - this should be good
         " });
-        assert_tree(&parsed_tree, ExpectTree::new(
-            TreeKind::ChangelogFile,
-            vec![
-                expected_title(),
-                expected_notable_changes(),
-                expected_about_format(),
-                expected_unreleased_with_change_groups(vec![
-                    ExpectChild::tree(
-                        TreeKind::ChangeGroup,
-                        vec![
-                            expected_change_group_header(ChangeGroup::Removed),
-                            expected_dummy_error("Change Group is missing the required list of changes"),
-                        ],
-                    ),
-                    ExpectChild::tree(
-                        TreeKind::ChangeGroup,
-                        vec![
-                            expected_markdown_error(
-                                indoc! { "
-                                        Expected one of the following change groups:
-        
-                                        ### Added, ### Changed, ### Deprecated, ### Fixed, ### Removed, ### Security
-        
-                                        but found:
-        
-                                        ### Chngd  
-                                    " }.trim(),
-                                |node| matches!(node, Node::Heading(h) if h.depth == 3),
-                            ),
-                            expected_change_group_list(),
-                        ]
-                    ),
-                    expected_change_group(ChangeGroup::Fixed)
-                ]),
-            ]),
+        assert_tree(
+            &parsed_tree,
+            ExpectTree::new(
+                TreeKind::ChangelogFile,
+                vec![
+                    expected_title(),
+                    expected_notable_changes(),
+                    expected_about_format(),
+                    expected_unreleased_with_change_groups(vec![
+                        ExpectChild::tree(
+                            TreeKind::ChangeGroup,
+                            vec![
+                                expected_change_group_header(ChangeGroup::Removed),
+                                expected_dummy_error("Change group is missing its list of changes"),
+                            ],
+                        ),
+                        ExpectChild::tree(
+                            TreeKind::ChangeGroup,
+                            vec![
+                                expected_markdown_error(
+                                    format!(
+                                        "Unknown change group `### Chngd`, expected one of {}",
+                                        format_change_group_headers()
+                                    ),
+                                    |node| matches!(node, Node::Heading(h) if h.depth == 3),
+                                ),
+                                expected_change_group_list(),
+                            ],
+                        ),
+                        expected_change_group(ChangeGroup::Fixed),
+                    ]),
+                ],
+            ),
         );
     }
 
@@ -1322,7 +1356,10 @@ mod tests {
             1,
             "Unexpected number of diagnostics: {diagnostics:?}"
         );
-        assert_eq!(diagnostics[0].message, "Duplicate change group found");
+        assert_eq!(
+            diagnostics[0].message,
+            "Duplicate change group `### Removed`"
+        );
     }
 
     #[test]
@@ -1353,7 +1390,7 @@ mod tests {
                     expected_unreleased_with_no_change_groups(),
                     ExpectChild::tree(TreeKind::Release, vec![
                         expected_markdown_error(
-                            "Invalid release version 'a.b.c' - Could not parse version 'a.b.c' as semver.\nReason: unexpected character 'a' while parsing major version number",
+                            "Invalid release version `a.b.c`, expected a semantic version (e.g., `1.0.0`)",
                             |node| matches!(node, Node::Heading(h) if h.depth == 2),
                         ),
                         expected_change_group(ChangeGroup::Fixed)
@@ -1391,7 +1428,7 @@ mod tests {
                     expected_unreleased_with_no_change_groups(),
                     ExpectChild::tree(TreeKind::Release, vec![
                         expected_markdown_error(
-                            "Invalid release date '2000-99-99' - Could not parse release date '2000-99-99' as YYYY-MM-DD.\nReason: input is out of range",
+                            "Invalid release date `2000-99-99`, expected a date formatted as `YYYY-MM-DD`",
                             |node| matches!(node, Node::Heading(h) if h.depth == 2),
                         ),
                         expected_change_group(ChangeGroup::Fixed)
@@ -1427,13 +1464,16 @@ mod tests {
                     expected_notable_changes(),
                     expected_about_format(),
                     expected_unreleased_with_no_change_groups(),
-                    ExpectChild::tree(TreeKind::Release, vec![
+                    ExpectChild::tree(
+                        TreeKind::Release,
+                        vec![
                         expected_markdown_error(
-                            "Invalid release tag 'YNKD' - Could not parse release tag 'YNKD'\nExpected: YANKED | NO CHANGES",
+                            "Invalid release tag `[YNKD]`, expected `[YANKED]` or `[NO CHANGES]`",
                             |node| matches!(node, Node::Heading(h) if h.depth == 2),
                         ),
                         expected_change_group(ChangeGroup::Fixed)
-                    ]),
+                    ],
+                    ),
                 ],
             ),
         );
@@ -1479,7 +1519,7 @@ mod tests {
         );
         assert_eq!(
             diagnostics[0].message,
-            "Release must have at least one change group listed or be tagged with [NO CHANGES]"
+            "Release 1.0.0 has no changes. List its changes under a change group (e.g., `### Added`) or tag it with `[NO CHANGES]`: `## [1.0.0] - 2000-01-01 [NO CHANGES]`"
         );
     }
 
@@ -1507,7 +1547,7 @@ mod tests {
                     expected_unreleased_with_no_change_groups(),
                     ExpectChild::tree(TreeKind::Release, vec![
                         expected_markdown_error(
-                            "Expected Release Header with the format '[<semver>] - <YYYY>-<MM>-<DD> [<tag>]' but found '## bad header'",
+                            "Expected a release header formatted as `## [<version>] - <YYYY-MM-DD>` with an optional `[YANKED]` or `[NO CHANGES]` tag but found `## bad header`",
                             |node| matches!(node, Node::Heading(h) if h.depth == 2),
                         )
                     ]),
@@ -1548,34 +1588,36 @@ mod tests {
                     expected_notable_changes(),
                     expected_about_format(),
                     expected_unreleased_with_no_change_groups(),
-                    expected_release("1.0.0".parse().unwrap(), "2000-01-01".parse().unwrap(), None, vec![
-                        ExpectChild::tree(
-                            TreeKind::ChangeGroup,
-                            vec![
-                                expected_change_group_header(ChangeGroup::Removed),
-                                expected_dummy_error("Change Group is missing the required list of changes"),
-                            ],
-                        ),
-                        ExpectChild::tree(
-                            TreeKind::ChangeGroup,
-                            vec![
-                                expected_markdown_error(
-                                    indoc! { "
-                                        Expected one of the following change groups:
-        
-                                        ### Added, ### Changed, ### Deprecated, ### Fixed, ### Removed, ### Security
-        
-                                        but found:
-        
-                                        ### Chngd  
-                                    " }.trim(),
-                                    |node| matches!(node, Node::Heading(h) if h.depth == 3),
-                                ),
-                                expected_change_group_list(),
-                            ]
-                        ),
-                        expected_change_group(ChangeGroup::Fixed)
-                    ]),
+                    expected_release(
+                        "1.0.0".parse().unwrap(),
+                        "2000-01-01".parse().unwrap(),
+                        None,
+                        vec![
+                            ExpectChild::tree(
+                                TreeKind::ChangeGroup,
+                                vec![
+                                    expected_change_group_header(ChangeGroup::Removed),
+                                    expected_dummy_error(
+                                        "Change group is missing its list of changes",
+                                    ),
+                                ],
+                            ),
+                            ExpectChild::tree(
+                                TreeKind::ChangeGroup,
+                                vec![
+                                    expected_markdown_error(
+                                        format!(
+                                            "Unknown change group `### Chngd`, expected one of {}",
+                                            format_change_group_headers()
+                                        ),
+                                        |node| matches!(node, Node::Heading(h) if h.depth == 3),
+                                    ),
+                                    expected_change_group_list(),
+                                ],
+                            ),
+                            expected_change_group(ChangeGroup::Fixed),
+                        ],
+                    ),
                 ],
             ),
         );
@@ -1635,10 +1677,7 @@ mod tests {
             1,
             "Unexpected number of diagnostics: {diagnostics:?}"
         );
-        assert_eq!(
-            diagnostics[0].message,
-            "Duplicate release version '1.0.0' found"
-        );
+        assert_eq!(diagnostics[0].message, "Duplicate release `1.0.0`");
     }
 
     #[test]
@@ -1691,7 +1730,7 @@ mod tests {
 
         let diagnostics = parsed_tree.get_diagnostics();
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].message, "Duplicate change group found");
+        assert_eq!(diagnostics[0].message, "Duplicate change group `### Fixed`");
     }
 
     #[test]
@@ -1770,13 +1809,10 @@ mod tests {
             2,
             "Unexpected number of diagnostics: {diagnostics:?}"
         );
-        assert_eq!(
-            diagnostics[0].message,
-            "Duplicate release version link '2.0.0' found"
-        );
+        assert_eq!(diagnostics[0].message, "Duplicate release link for `2.0.0`");
         assert_eq!(
             diagnostics[1].message,
-            "Release link version does not match any listed releases"
+            "Release link does not match any of the listed releases"
         );
     }
 

@@ -86,6 +86,23 @@ pub(crate) fn step_summary_file() -> Option<PathBuf> {
     std::env::var("GITHUB_STEP_SUMMARY").ok().map(PathBuf::from)
 }
 
+/// The URL for viewing a file (relative to the workspace) at the commit that triggered the workflow.
+/// `?plain=1` makes GitHub show the source instead of the rendered markdown so lines can be linked.
+pub(crate) fn file_url(path: &Path) -> Option<String> {
+    let server_url = std::env::var("GITHUB_SERVER_URL").ok()?;
+    let repository = std::env::var("GITHUB_REPOSITORY").ok()?;
+    let sha = std::env::var("GITHUB_SHA").ok()?;
+    let path = path
+        .components()
+        .filter(|component| *component != std::path::Component::CurDir)
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(format!(
+        "{server_url}/{repository}/blob/{sha}/{path}?plain=1"
+    ))
+}
+
 /// The name of the branch a pull request targets. Only available for pull request events.
 pub(crate) fn base_ref() -> Option<String> {
     std::env::var("GITHUB_BASE_REF")

@@ -127,7 +127,7 @@ fn listing_no_changes_suggests_the_no_changes_tag() {
         assert!(
             diagnostics[0]
                 .1
-                .starts_with("Releases without changes must be tagged with [NO CHANGES]"),
+                .starts_with("Releases without changes must be tagged with `[NO CHANGES]`"),
             "{diagnostics:?}"
         );
     }
@@ -137,9 +137,9 @@ fn listing_no_changes_suggests_the_no_changes_tag() {
 fn changes_without_a_change_group_are_reported_once() {
     let diagnostics = diagnostics("## [1.0.0] - 2024-01-01\n\n- Some change\n");
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert!(diagnostics[0].1.starts_with(
-        "This list of changes must be placed under one of the following change group headings"
-    ));
+    assert!(diagnostics[0]
+        .1
+        .starts_with("Changes must be listed under a change group heading"));
 }
 
 #[test]
@@ -149,8 +149,19 @@ fn release_with_nothing_in_it_is_reported() {
         diagnostics,
         vec![(
             10,
-            "Release must have at least one change group listed or be tagged with [NO CHANGES]"
+            "Release 1.0.0 has no changes. List its changes under a change group (e.g., `### Added`) or tag it with `[NO CHANGES]`: `## [1.0.0] - 2024-01-01 [NO CHANGES]`"
                 .to_string()
+        )]
+    );
+}
+
+#[test]
+fn misspelled_change_group_is_reported_once() {
+    assert_eq!(
+        diagnostics("## [1.0.0] - 2024-01-01\n\n### Addedd\n\n- One\n"),
+        vec![(
+            12,
+            "Unknown change group `### Addedd`, expected one of `### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed`, or `### Security`".to_string()
         )]
     );
 }

@@ -1,6 +1,6 @@
 use crate::gha::{get_boolean_input, get_multiline_input, InputError, Location};
 use glob::glob;
-use keep_a_changelog_file::{Changelog, Changes, Diagnostic};
+use keep_a_changelog_file::{Changelog, Changes, Diagnostic, Position};
 use std::fmt::{Display, Formatter};
 use std::fs;
 use std::io::Write;
@@ -73,6 +73,7 @@ fn execute_action() -> Result<bool, ActionError> {
         };
 
         reports.push(ValidationReport {
+            file_url: gha::file_url(&changelog_file),
             changelog_file,
             contents_validation,
             unreleased_validation,
@@ -224,6 +225,8 @@ impl Display for ActionError {
 
 struct ValidationReport {
     changelog_file: PathBuf,
+    /// Where the changelog can be viewed on GitHub, if known.
+    file_url: Option<String>,
     contents_validation: ContentsValidation,
     unreleased_validation: UnreleasedValidation,
 }
@@ -270,47 +273,26 @@ impl Display for ValidationReport {
 
         if let ContentsValidation::Fail(diagnostics) = &self.contents_validation {
             writeln!(f)?;
-            writeln!(f, "<table>")?;
-            writeln!(f, "  <thead>")?;
-            writeln!(f, "    <tr>")?;
-            writeln!(f, "      <th align=\"right\">Line</th>")?;
-            writeln!(f, "      <th align=\"right\">Column</th>")?;
-            writeln!(f, "      <th>Error</th>")?;
-            writeln!(f, "    </tr>")?;
-            writeln!(f, "  </thead>")?;
-            writeln!(f, "  <tbody>")?;
             for diagnostic in diagnostics {
-                writeln!(f, "    <tr>")?;
-                writeln!(
-                    f,
-                    "      <td align=\"right\">{}</td>",
-                    diagnostic.position.start.line
-                )?;
-                writeln!(
-                    f,
-                    "      <td align=\"right\">{}</td>",
-                    diagnostic.position.start.column
-                )?;
-                writeln!(
-                    f,
-                    "      <td><pre>{}</pre></td>",
-                    escape_html(&diagnostic.message)
-                )?;
-                writeln!(f, "    </tr>")?;
+                let Position { start, end } = diagnostic.position;
+                let (label, anchor) = if end.line > start.line {
+                    (
+                        format!("Lines {}–{}", start.line, end.line),
+                        format!("L{}-L{}", start.line, end.line),
+                    )
+                } else {
+                    (format!("Line {}", start.line), format!("L{}", start.line))
+                };
+                match &self.file_url {
+                    Some(url) => write!(f, "- [{label}]({url}#{anchor})")?,
+                    None => write!(f, "- {label}")?,
+                }
+                writeln!(f, ": {}", diagnostic.message)?;
             }
-            writeln!(f, "  </tbody>")?;
-            writeln!(f, "</table>")?;
         }
 
         Ok(())
     }
-}
-
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 #[cfg(test)]
@@ -357,21 +339,24 @@ mod tests {
     }
 
     #[test]
-    fn report_escapes_diagnostics() {
+    fn report_links_diagnostics_to_lines() {
         let diagnostics = "# Changelog\n\n## <1.0.0>\n"
             .parse::<Changelog>()
             .unwrap_err();
-        let report = ValidationReport {
-            changelog_file: PathBuf::from("CHANGELOG.md"),
-            contents_validation: ContentsValidation::Fail(diagnostics),
-            unreleased_validation: UnreleasedValidation::Skipped,
-        }
-        .to_string();
-        assert!(report.starts_with(&format!(
-            "### `CHANGELOG.md`\n\n- {CONTENTS_VALIDATION} - :red_circle: Fail\n- {UNRELEASED_VALIDATION} - :white_circle: Skip\n"
-        )));
-        assert!(report.contains("&lt;1.0.0&gt;"), "{report}");
-        assert!(!report.contains("<1.0.0>"), "{report}");
+        let report = |file_url: Option<&str>| {
+            ValidationReport {
+                changelog_file: PathBuf::from("CHANGELOG.md"),
+                file_url: file_url.map(ToString::to_string),
+                contents_validation: ContentsValidation::Fail(diagnostics.clone()),
+                unreleased_validation: UnreleasedValidation::Skipped,
+            }
+            .to_string()
+        };
+        let linked = report(Some("https://github.com/o/r/blob/abc/CHANGELOG.md?plain=1"));
+        assert!(linked.starts_with(&format!(
+            "### `CHANGELOG.md`\n\n- {CONTENTS_VALIDATION} - :red_circle: Fail\n- {UNRELEASED_VALIDATION} - :white_circle: Skip\n\n- [Line 2](https://github.com/o/r/blob/abc/CHANGELOG.md?plain=1#L2): "
+        )), "{linked}");
+        assert!(report(None).contains("\n- Line 2: "));
     }
 
     #[test]
@@ -379,6 +364,7 @@ mod tests {
         let report = |unreleased_validation| {
             ValidationReport {
                 changelog_file: PathBuf::from("CHANGELOG.md"),
+                file_url: None,
                 contents_validation: ContentsValidation::Pass,
                 unreleased_validation,
             }
@@ -386,13 +372,5 @@ mod tests {
         };
         assert!(report(UnreleasedValidation::Checked(0)).contains(":white_circle: No"));
         assert!(report(UnreleasedValidation::Checked(2)).contains(":large_blue_circle: Yes (2)"));
-    }
-
-    #[test]
-    fn html_escaping() {
-        assert_eq!(
-            escape_html("<a href=\"x\">&</a>"),
-            "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;"
-        );
     }
 }
